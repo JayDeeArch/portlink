@@ -12,7 +12,7 @@ use portlink::config::{
     AclConfig, ClientConfig, ClientCoreConfig, SecretString, ServerConfig, StaticClientConfig,
     StaticForwardConfig, generate_client_token,
 };
-use portlink::proto::{Proto, ProxyProtocol};
+use portlink::proto::{MAX_UDP_PAYLOAD, Proto, ProxyProtocol};
 use portlink::server::RunningServer;
 
 struct TestHarness {
@@ -76,43 +76,37 @@ async fn wait_until_online(server: &RunningServer, client_id: &str) {
     panic!("client '{client_id}' did not come online in time");
 }
 
-async fn free_udp_port() -> u16 {
-    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    s.local_addr().unwrap().port()
+async fn udp_rule(id: &str, target: &UdpSocket, idle_secs: u32) -> StaticForwardConfig {
+    let addr = target.local_addr().unwrap();
+    let public = UdpSocket::bind((addr.ip(), 0)).await.unwrap();
+    StaticForwardConfig {
+        id: id.into(),
+        client_id: "client1".into(),
+        name: id.into(),
+        proto: Proto::Udp,
+        bind_addr: addr.ip(),
+        public_port: public.local_addr().unwrap().port(),
+        target_host: addr.ip().to_string(),
+        target_port: addr.port(),
+        proxy_protocol: ProxyProtocol::Off,
+        allow_cidrs: vec![],
+        max_conns: None,
+        udp_idle_secs: Some(idle_secs),
+        unbind_when_offline: false,
+        enabled: true,
+    }
 }
 
 #[tokio::test]
 async fn udp_echo_multiple_peers_and_early_burst() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
-
+    let fwd = udp_rule("fwd_udp", &target, 30).await;
     let target_task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        loop {
-            let Ok((n, peer)) = target.recv_from(&mut buf).await else {
-                break;
-            };
+        while let Ok((n, peer)) = target.recv_from(&mut buf).await {
             let _ = target.send_to(&buf[..n], peer).await;
         }
     });
-
-    let pub_port = free_udp_port().await;
-    let fwd = StaticForwardConfig {
-        id: "fwd_udp".into(),
-        client_id: "client1".into(),
-        name: "udp-echo".into(),
-        proto: Proto::Udp,
-        bind_addr: "127.0.0.1".parse().unwrap(),
-        public_port: pub_port,
-        target_host: "127.0.0.1".into(),
-        target_port,
-        proxy_protocol: ProxyProtocol::Off,
-        allow_cidrs: vec![],
-        max_conns: None,
-        udp_idle_secs: Some(30),
-        unbind_when_offline: false,
-        enabled: true,
-    };
 
     let harness = start_test_server(vec![fwd], 64).await;
     let public_addr = harness.server.forward_manager.udp_addr("fwd_udp").unwrap();
@@ -177,31 +171,13 @@ async fn udp_echo_multiple_peers_and_early_burst() {
 #[tokio::test]
 async fn udp_flow_cap_and_idle_expiry() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
+    let fwd = udp_rule("fwd_cap", &target, 1).await;
     let target_task = tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         while let Ok((n, peer)) = target.recv_from(&mut buf).await {
             let _ = target.send_to(&buf[..n], peer).await;
         }
     });
-
-    let pub_port = free_udp_port().await;
-    let fwd = StaticForwardConfig {
-        id: "fwd_cap".into(),
-        client_id: "client1".into(),
-        name: "udp-cap".into(),
-        proto: Proto::Udp,
-        bind_addr: "127.0.0.1".parse().unwrap(),
-        public_port: pub_port,
-        target_host: "127.0.0.1".into(),
-        target_port,
-        proxy_protocol: ProxyProtocol::Off,
-        allow_cidrs: vec![],
-        max_conns: None,
-        udp_idle_secs: Some(1),
-        unbind_when_offline: false,
-        enabled: true,
-    };
 
     // Cap at 2 concurrent UDP flows
     let harness = start_test_server(vec![fwd], 2).await;
@@ -220,33 +196,43 @@ async fn udp_flow_cap_and_idle_expiry() {
     let p2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let p3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
+    // Queue all peers before yielding the single-threaded runtime. Pending
+    // opens must occupy slots even before their flow tasks are first polled.
+    for peer in [&p1, &p2, &p3] {
+        peer.writable().await.unwrap();
+    }
+    p1.try_send_to(b"one", public_addr).unwrap();
+    p2.try_send_to(b"two", public_addr).unwrap();
+    p3.try_send_to(b"three", public_addr).unwrap();
+    p1.try_send_to(b"again", public_addr).unwrap();
+
     let mut buf = [0u8; 128];
-    p1.send_to(b"one", public_addr).await.unwrap();
     let (n, _) = tokio::time::timeout(Duration::from_secs(2), p1.recv_from(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(&buf[..n], b"one");
 
-    p2.send_to(b"two", public_addr).await.unwrap();
     let (n, _) = tokio::time::timeout(Duration::from_secs(2), p2.recv_from(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(&buf[..n], b"two");
 
-    // 3rd flow exceeds cap of 2 and must be dropped
-    p3.send_to(b"three", public_addr).await.unwrap();
-    let p3_res = tokio::time::timeout(Duration::from_millis(250), p3.recv_from(&mut buf)).await;
-    assert!(p3_res.is_err());
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), p1.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"again");
 
     let rule_stats = harness.server.stats.rule("fwd_cap");
+    assert_eq!(rule_stats.total_udp_flows.load(Ordering::Relaxed), 2);
     assert_eq!(rule_stats.active_udp_flows.load(Ordering::Relaxed), 2);
-    assert!(
+    assert_eq!(
         rule_stats
             .udp_packets_dropped_flow_cap
-            .load(Ordering::Relaxed)
-            >= 1
+            .load(Ordering::Relaxed),
+        1
     );
 
     // Wait for 1s idle timeout + 1s sweeper tick to expire both flows
@@ -267,10 +253,102 @@ async fn udp_flow_cap_and_idle_expiry() {
         .unwrap()
         .unwrap();
     assert_eq!(&buf[..n], b"three-after");
+    assert_eq!(rule_stats.total_udp_flows.load(Ordering::Relaxed), 3);
 
     target_task.abort();
     client_sd.cancel();
     let _ = client_task.await;
+    harness
+        .server
+        .shutdown_and_wait(Duration::from_secs(2))
+        .await;
+}
+
+#[tokio::test]
+async fn udp_metrics_distinguish_oversized_packets_from_offline_drops() {
+    let target = UdpSocket::bind("[::1]:0").await.unwrap();
+    let fwd = udp_rule("fwd_drops", &target, 30).await;
+    let harness = start_test_server(vec![fwd], 1).await;
+    let public = harness
+        .server
+        .forward_manager
+        .udp_addr("fwd_drops")
+        .unwrap();
+    let stats = harness.server.stats.rule("fwd_drops");
+    let peer = UdpSocket::bind("[::1]:0").await.unwrap();
+    peer.send_to(&vec![1; MAX_UDP_PAYLOAD + 1], public)
+        .await
+        .unwrap();
+    peer.send_to(b"one", public).await.unwrap();
+    peer.send_to(b"two", public).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while stats.udp_packets_dropped_offline.load(Ordering::Relaxed) < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stats.total_udp_flows.load(Ordering::Relaxed), 0);
+        let mut stream = TcpStream::connect(harness.server.web_addr).await.unwrap();
+        stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"));
+        for (reason, count) in [("offline", 2), ("oversize", 1), ("flow_cap", 0)] {
+            let expected = format!(
+                "portlink_udp_packets_dropped_total{{rule_id=\"fwd_drops\",reason=\"{reason}\"}} {count}"
+            );
+            assert!(reply.lines().any(|line| line == expected), "missing {expected}");
+        }
+    })
+    .await
+    .unwrap();
+    harness
+        .server
+        .shutdown_and_wait(Duration::from_secs(2))
+        .await;
+}
+
+#[tokio::test]
+async fn udp_ipv6_drops_oversized_datagrams_without_truncating_or_closing_the_flow() {
+    let target = UdpSocket::bind("[::1]:0").await.unwrap();
+    let fwd = udp_rule("fwd_v6", &target, 30).await;
+    let harness = start_test_server(vec![fwd], 1).await;
+    let public = harness.server.forward_manager.udp_addr("fwd_v6").unwrap();
+    let client_cfg = make_client_config(
+        harness.server.control_addr,
+        &harness.token,
+        &harness.server.spki_fingerprint,
+    );
+    let shutdown = CancellationToken::new();
+    let client = tokio::spawn(run_client(client_cfg, shutdown.clone()));
+    wait_until_online(&harness.server, "client1").await;
+
+    let peer = UdpSocket::bind("[::1]:0").await.unwrap();
+    let oversize = vec![0xAA; MAX_UDP_PAYLOAD + 1];
+    let valid = vec![0xBB; MAX_UDP_PAYLOAD];
+    let mut buf = vec![0; MAX_UDP_PAYLOAD + 1];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // IPv6 permits larger datagrams than the wire protocol supports.
+        // In both directions only the following intact payload may arrive.
+        peer.send_to(&oversize, public).await.unwrap();
+        peer.send_to(&valid, public).await.unwrap();
+        let (n, client_addr) = target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(n, valid.len());
+        assert!(buf[..n] == valid);
+
+        target.send_to(&oversize, client_addr).await.unwrap();
+        target.send_to(&valid, client_addr).await.unwrap();
+        let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from, public);
+        assert_eq!(n, valid.len());
+        assert!(buf[..n] == valid);
+
+        peer.send_to(&[], public).await.unwrap();
+        assert_eq!(target.recv_from(&mut buf).await.unwrap(), (0, client_addr));
+    })
+    .await
+    .unwrap();
+    shutdown.cancel();
+    let _ = client.await;
     harness
         .server
         .shutdown_and_wait(Duration::from_secs(2))

@@ -171,6 +171,21 @@ The client initiates the connection to the server, so it does not need an inboun
 
 Once the client appears online, open **Forwards** in the web UI to add, edit, filter, toggle, or delete rules live. Choose TCP, UDP, or both; a public bind address and port on the server; optional source CIDR restrictions; PROXY protocol (v1/v2); and the target host and port reachable from the client. The server binds the public listener and pushes the rule to the client without a restart. Confirm the selected public port is permitted by the server port policy (editable under **Settings**) and is reachable through your firewall.
 
+### UDP limits and packet drops
+
+Each UDP rule can serve up to `limits.max_udp_flows_per_rule` peers at once
+(default 4,096). A peer uses a slot as soon as the server starts opening
+its tunnel. At capacity, existing peers can keep sending and new peers
+must retry when a slot becomes available. The server checks for idle
+flows every five seconds or sooner for shorter `udp_idle_secs` settings.
+
+PortLink carries UDP payloads up to 65,507 bytes, including empty datagrams.
+Larger IPv6 datagrams are dropped in full. Upgrade both server and client
+for this behavior in both directions. The server reports public-side drops
+in `portlink_udp_packets_dropped_total` on `/metrics`, grouped by `rule_id`
+and `reason` (`acl_denied`, `channel_full`, `flow_cap`, `offline`, or
+`oversize`). Oversized replies from a target appear in the client's debug log.
+
 ## Check configuration before startup
 
 Validate a TOML file and the current shell's environment overrides without

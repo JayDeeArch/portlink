@@ -146,24 +146,20 @@ pub async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
             "portlink_udp_flows_active{{rule_id=\"{}\"}} {active_udp}",
             f.id
         );
-        let _ = writeln!(
-            out,
-            "portlink_udp_packets_dropped_total{{rule_id=\"{}\",reason=\"channel_full\"}} {}",
-            f.id,
-            rs.udp_packets_dropped_channel_full.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(
-            out,
-            "portlink_udp_packets_dropped_total{{rule_id=\"{}\",reason=\"flow_cap\"}} {}",
-            f.id,
-            rs.udp_packets_dropped_flow_cap.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(
-            out,
-            "portlink_udp_packets_dropped_total{{rule_id=\"{}\",reason=\"acl_denied\"}} {}",
-            f.id,
-            rs.udp_packets_dropped_acl.load(Ordering::Relaxed)
-        );
+        for (reason, counter) in [
+            ("channel_full", &rs.udp_packets_dropped_channel_full),
+            ("flow_cap", &rs.udp_packets_dropped_flow_cap),
+            ("acl_denied", &rs.udp_packets_dropped_acl),
+            ("offline", &rs.udp_packets_dropped_offline),
+            ("oversize", &rs.udp_packets_dropped_oversize),
+        ] {
+            let _ = writeln!(
+                out,
+                "portlink_udp_packets_dropped_total{{rule_id=\"{}\",reason=\"{reason}\"}} {}",
+                f.id,
+                counter.load(Ordering::Relaxed)
+            );
+        }
         let _ = writeln!(
             out,
             "portlink_bytes_total{{rule_id=\"{}\",proto=\"{}\",dir=\"rx\"}} {rx}",

@@ -9,6 +9,7 @@ use tracing::debug;
 
 use crate::client::acl::TargetAcl;
 use crate::client::{resolve_rule_target, send_open_err};
+use crate::common::sockets::UDP_RECV_BUFFER_SIZE;
 use crate::proto::codec::{PrefixedStream, send_msg, udp_datagram_framed};
 use crate::proto::{MAX_UDP_PAYLOAD, OpenErrCode, OpenResponse, Rule};
 use crate::transport::MuxStream;
@@ -54,7 +55,7 @@ pub async fn handle_udp_open(
     }
 
     let mut dgram_stream = udp_datagram_framed(PrefixedStream::from_framed(framed));
-    let mut recv_buf = vec![0u8; MAX_UDP_PAYLOAD];
+    let mut recv_buf = vec![0u8; UDP_RECV_BUFFER_SIZE];
     let safety_idle = Duration::from_secs(u64::from(rule.udp_idle_secs).max(5) + 15);
 
     loop {
@@ -79,6 +80,9 @@ pub async fn handle_udp_open(
             }
             res = sock.recv(&mut recv_buf) => {
                 match res {
+                    Ok(n) if n > MAX_UDP_PAYLOAD => {
+                        debug!(rule_id = %rule.id, size = n, "dropping oversized UDP reply");
+                    }
                     Ok(n) => {
                         let pkt = Bytes::copy_from_slice(&recv_buf[..n]);
                         if let Err(e) = dgram_stream.send(pkt).await {

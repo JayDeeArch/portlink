@@ -18,6 +18,8 @@ pub struct RuleStats {
     pub udp_packets_dropped_channel_full: AtomicU64,
     pub udp_packets_dropped_flow_cap: AtomicU64,
     pub udp_packets_dropped_acl: AtomicU64,
+    pub udp_packets_dropped_offline: AtomicU64,
+    pub udp_packets_dropped_oversize: AtomicU64,
 }
 
 impl RuleStats {

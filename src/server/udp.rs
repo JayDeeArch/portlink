@@ -14,6 +14,7 @@ use tracing::{debug, error};
 
 use crate::common::canonicalize_addr;
 use crate::common::cidr::source_ip_allowed;
+use crate::common::sockets::UDP_RECV_BUFFER_SIZE;
 use crate::proto::codec::{
     PrefixedStream, data_header_framed, recv_msg_required, send_msg, udp_datagram_framed,
 };
@@ -36,8 +37,17 @@ pub struct UdpAcceptCtx {
 
 struct UdpFlowEntry {
     tx: mpsc::Sender<Bytes>,
-    last_activity_secs: AtomicU64,
+    last_activity_ns: AtomicU64,
     cancel: CancellationToken,
+}
+
+impl UdpFlowEntry {
+    fn is_idle(&self, now_ns: u64, idle_secs: u64) -> bool {
+        let last = self.last_activity_ns.load(Ordering::Relaxed);
+        // Round only the elapsed interval. Rounding both timestamps can
+        // expire a flow just milliseconds after its most recent datagram.
+        Duration::from_nanos(now_ns.saturating_sub(last)).as_secs() >= idle_secs
+    }
 }
 
 struct FlowCounterGuard {
@@ -45,10 +55,25 @@ struct FlowCounterGuard {
 }
 
 impl FlowCounterGuard {
-    fn new(stats: Arc<RuleStats>) -> Self {
-        stats.active_udp_flows.fetch_add(1, Ordering::Relaxed);
-        stats.total_udp_flows.fetch_add(1, Ordering::Relaxed);
-        Self { stats }
+    fn try_acquire(stats: &Arc<RuleStats>, limit: usize) -> Option<Self> {
+        let mut active = stats.active_udp_flows.load(Ordering::Relaxed);
+        while active < limit as u64 {
+            match stats.active_udp_flows.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    stats.total_udp_flows.fetch_add(1, Ordering::Relaxed);
+                    return Some(Self {
+                        stats: stats.clone(),
+                    });
+                }
+                Err(current) => active = current,
+            }
+        }
+        None
     }
 }
 
@@ -68,7 +93,7 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tasks = JoinSet::new();
 
-    let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
+    let mut buf = vec![0u8; UDP_RECV_BUFFER_SIZE];
     loop {
         let (len, raw_peer) = tokio::select! {
             _ = ctx.cancel.cancelled() => {
@@ -76,22 +101,14 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
                 break;
             }
             _ = tick.tick() => {
-                let now = epoch.elapsed().as_secs();
-                let mut expired: Vec<(SocketAddr, Arc<UdpFlowEntry>)> = Vec::new();
-                for item in flows.iter() {
-                    let last = item.value().last_activity_secs.load(Ordering::Relaxed);
-                    if now.saturating_sub(last) >= idle_secs {
-                        expired.push((*item.key(), item.value().clone()));
-                    }
-                }
-                for (key, entry) in expired {
-                    if flows
-                        .remove_if(&key, |_, current| Arc::ptr_eq(current, &entry))
-                        .is_some()
-                    {
+                let now_ns = epoch.elapsed().as_nanos() as u64;
+                flows.retain(|_, entry| {
+                    let expired = entry.is_idle(now_ns, idle_secs);
+                    if expired {
                         entry.cancel.cancel();
                     }
-                }
+                    !expired
+                });
                 continue;
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
@@ -127,14 +144,22 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
             continue;
         }
 
-        let payload = Bytes::copy_from_slice(&buf[..len]);
-        let now_secs = epoch.elapsed().as_secs();
+        if len > MAX_UDP_PAYLOAD {
+            ctx.stats
+                .udp_packets_dropped_oversize
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
 
-        if let Some(existing) = flows.get(&canonical_peer).map(|e| e.value().clone()) {
-            existing
-                .last_activity_secs
-                .store(now_secs, Ordering::Relaxed);
-            if existing.tx.try_send(payload).is_err() {
+        let now_ns = epoch.elapsed().as_nanos() as u64;
+
+        if let Some(existing) = flows.get(&canonical_peer) {
+            if let Ok(permit) = existing.tx.try_reserve() {
+                existing
+                    .last_activity_ns
+                    .fetch_max(now_ns, Ordering::Relaxed);
+                permit.send(Bytes::copy_from_slice(&buf[..len]));
+            } else {
                 ctx.stats
                     .udp_packets_dropped_channel_full
                     .fetch_add(1, Ordering::Relaxed);
@@ -142,69 +167,56 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
             continue;
         }
 
-        // Miss: verify client online & flow cap before creating a new flow.
         let Some(session) = ctx.registry.get_session(&ctx.client_id) else {
+            ctx.stats
+                .udp_packets_dropped_offline
+                .fetch_add(1, Ordering::Relaxed);
             continue;
         };
 
-        if ctx.stats.active_udp_flows.load(Ordering::Relaxed) as usize >= ctx.max_udp_flows {
+        // Reserve before allocating or spawning. A burst can otherwise fill
+        // the accept loop before any pending open gets its first poll.
+        let Some(guard) = FlowCounterGuard::try_acquire(&ctx.stats, ctx.max_udp_flows) else {
             ctx.stats
                 .udp_packets_dropped_flow_cap
                 .fetch_add(1, Ordering::Relaxed);
             continue;
-        }
+        };
 
         let (tx, rx) = mpsc::channel(FLOW_CHANNEL_CAP);
+        tx.try_send(Bytes::copy_from_slice(&buf[..len]))
+            .expect("new UDP flow channel has capacity");
         let flow_cancel = ctx.cancel.child_token();
         let new_entry = Arc::new(UdpFlowEntry {
             tx,
-            last_activity_secs: AtomicU64::new(now_secs),
+            last_activity_ns: AtomicU64::new(now_ns),
             cancel: flow_cancel.clone(),
         });
 
-        let inserted = match flows.entry(canonical_peer) {
-            dashmap::mapref::entry::Entry::Occupied(occ) => {
-                // Another task (if any) beat us; reuse existing.
-                let entry = occ.get().clone();
-                entry.last_activity_secs.store(now_secs, Ordering::Relaxed);
-                if entry.tx.try_send(payload).is_err() {
-                    ctx.stats
-                        .udp_packets_dropped_channel_full
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                let _ = new_entry.tx.try_send(payload);
-                vac.insert(new_entry.clone());
-                true
-            }
+        // Only this loop inserts entries. Flow tasks may remove their own.
+        flows.insert(canonical_peer, new_entry.clone());
+        let task_flows = flows.clone();
+        let session_cancel = session.cancel.clone();
+        let flow_ctx = UdpFlowTaskCtx {
+            rule_id: ctx.rule_id.clone(),
+            canonical_peer,
+            raw_peer,
+            entry: new_entry.clone(),
+            rx,
+            socket: socket.clone(),
+            session,
+            stats: ctx.stats.clone(),
+            epoch,
         };
-
-        if inserted {
-            let task_flows = flows.clone();
-            let flow_ctx = UdpFlowTaskCtx {
-                rule_id: ctx.rule_id.clone(),
-                canonical_peer,
-                raw_peer,
-                entry: new_entry.clone(),
-                rx,
-                socket: socket.clone(),
-                session,
-                stats: ctx.stats.clone(),
-                epoch,
-                cancel: flow_cancel,
-            };
-            tasks.spawn(async move {
-                let _guard = FlowCounterGuard::new(flow_ctx.stats.clone());
-                let cancel = flow_ctx.cancel.clone();
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    _ = run_udp_flow_task(flow_ctx) => {}
-                }
-                task_flows.remove_if(&canonical_peer, |_, cur| Arc::ptr_eq(cur, &new_entry));
-            });
-        }
+        tasks.spawn(async move {
+            let _guard = guard;
+            tokio::select! {
+                _ = flow_cancel.cancelled() => {}
+                _ = session_cancel.cancelled() => {}
+                _ = run_udp_flow_task(flow_ctx) => {}
+            }
+            task_flows.remove_if(&canonical_peer, |_, cur| Arc::ptr_eq(cur, &new_entry));
+        });
     }
 
     for item in flows.iter() {
@@ -229,7 +241,6 @@ struct UdpFlowTaskCtx {
     session: Arc<SessionHandle>,
     stats: Arc<RuleStats>,
     epoch: Instant,
-    cancel: CancellationToken,
 }
 
 async fn run_udp_flow_task(mut ctx: UdpFlowTaskCtx) {
@@ -290,8 +301,6 @@ async fn run_udp_flow_task(mut ctx: UdpFlowTaskCtx) {
 
     loop {
         tokio::select! {
-            _ = ctx.cancel.cancelled() => break,
-            _ = ctx.session.cancel.cancelled() => break,
             maybe_pkt = ctx.rx.recv() => {
                 let Some(pkt) = maybe_pkt else {
                     break;
@@ -312,8 +321,8 @@ async fn run_udp_flow_task(mut ctx: UdpFlowTaskCtx) {
                 match inbound {
                     Some(Ok(bytes)) => {
                         ctx.entry
-                            .last_activity_secs
-                            .store(ctx.epoch.elapsed().as_secs(), Ordering::Relaxed);
+                            .last_activity_ns
+                            .fetch_max(ctx.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         if let Err(e) = ctx.socket.send_to(&bytes, ctx.raw_peer).await {
                             debug!(
                                 rule_id = %ctx.rule_id,
@@ -338,5 +347,40 @@ async fn run_udp_flow_task(mut ctx: UdpFlowTaskCtx) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_timeout_measures_the_full_interval_across_second_boundaries() {
+        let (tx, _rx) = mpsc::channel(1);
+        let entry = UdpFlowEntry {
+            tx,
+            last_activity_ns: AtomicU64::new(999_000_000),
+            cancel: CancellationToken::new(),
+        };
+        assert!(!entry.is_idle(998_000_000, 1));
+        assert!(!entry.is_idle(1_000_000_000, 1));
+        assert!(!entry.is_idle(1_998_999_999, 1));
+        assert!(entry.is_idle(1_999_000_000, 1));
+    }
+
+    #[tokio::test]
+    async fn aborted_pending_flow_releases_capacity_before_first_poll() {
+        let stats = RuleStats::new();
+        let guard = FlowCounterGuard::try_acquire(&stats, 1).unwrap();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        assert!(FlowCounterGuard::try_acquire(&stats, 1).is_none());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(stats.active_udp_flows.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.total_udp_flows.load(Ordering::Relaxed), 1);
+        assert!(FlowCounterGuard::try_acquire(&stats, 1).is_some());
     }
 }
